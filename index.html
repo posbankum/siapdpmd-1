@@ -46,6 +46,8 @@
     .rekap-pegawai-details div{overflow-wrap:anywhere}
     .rekap-evidence{font-size:8pt;overflow-wrap:anywhere}
     .rekap-evidence a{color:#1d4ed8;text-decoration:underline;word-break:break-all}
+    #rekap-kinerja-month-body img[data-report-photo]{display:block;margin:0 auto;width:92px;height:66px;object-fit:cover;background:#f8fafc}
+    @media print { #rekap-kinerja-month-body img[data-report-photo]{width:72px;height:52px;object-fit:contain} #rekap-kinerja-month-body td{font-size:8pt} }
     .rekap-signatures { display:grid; grid-template-columns:1fr 1fr; gap:35px; margin-top:30px; page-break-inside:avoid; }
     .rekap-signature { min-height:110px; text-align:center; font-size:10pt; }
     .rekap-signature .sign-space { height:55px; }\n    .final-kinerja-signatures { grid-template-columns:repeat(3,minmax(0,1fr)); gap:18px; }
@@ -2079,14 +2081,22 @@
               reportPhotoLoads.set(reportId, promise);
               promise.catch(() => reportPhotoLoads.delete(reportId));
             }
-            const result = await promise;
+            let result;
+            try { result = await promise; }
+            catch (firstErr) {
+              reportPhotoLoads.delete(reportId);
+              result = await gasCall('getReportPhoto', {reportId});
+              reportPhotoLoads.set(reportId, Promise.resolve(result));
+            }
             if (!img.isConnected) return;
+            if (!result || !/^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(String(result.foto || ''))) throw new Error('Format foto dari server tidak valid.');
+            img.onload = () => { img.dataset.loaded = '1'; img.alt = 'Foto dokumentasi kegiatan'; };
+            img.onerror = () => { img.alt = 'Foto tidak dapat ditampilkan'; img.title = 'Berkas foto berhasil diambil tetapi gagal dirender oleh browser.'; };
             img.src = result.foto;
-            img.dataset.loaded = '1';
-            img.onerror = () => { img.alt = 'Foto tidak dapat ditampilkan'; img.style.display='none'; };
-          } catch (_) {
+          } catch (photoErr) {
             img.alt = 'Foto belum dapat dimuat';
-            img.title = 'Foto dimuat saat diperlukan; periksa akses jika masalah berulang.';
+            img.title = 'Foto gagal dimuat: ' + (photoErr.message || 'periksa akses Google Drive dan deployment.');
+            img.style.background = '#fff7ed';
           } finally {
             delete img.dataset.loading;
             reportPhotoActive--;
@@ -3109,8 +3119,14 @@
           const rhkName = rhk?.uraianHasilKerja || r.rhkUraian || '—';
           const volume = r.volume ?? r.realisasiQty ?? '';
           const unit = r.output || rhk?.satuanTarget || '';
-          return `<tr><td class="p-3 whitespace-nowrap">${escapeHTML(formatDateDisplay(r.tanggal))}</td><td class="p-3 whitespace-nowrap">${escapeHTML(r.jamMulai ? formatTimeDisplay(r.jamMulai) : '—')}–${escapeHTML(r.jamSelesai ? formatTimeDisplay(r.jamSelesai) : '—')}</td><td class="p-3">${escapeHTML(rhkName)}</td><td class="p-3">${escapeHTML(r.kegiatan || '')}</td><td class="p-3 text-center font-bold">${escapeHTML(String(volume))}</td><td class="p-3">${escapeHTML(unit)}</td><td class="p-2 text-center align-middle">${r.foto ? `<a href="#" data-report-photo-id="${escapeHTML(String(r.id))}" onclick="openReportPhotoById(${safeJsArg(r.id)});return false" class="inline-flex items-center gap-1 text-blue-700 underline font-semibold"><i class="fa-regular fa-image"></i> Lihat foto</a>` : '<span class="text-slate-400">Tidak ada foto</span>'}</td></tr>`;
+          const reportIdAttr = escapeHTML(String(r.id || ''));
+          const photoCell = r.foto
+            ? `<div class="flex flex-col items-center gap-1"><img data-report-photo="${reportIdAttr}" alt="Memuat foto kegiatan…" loading="lazy" style="width:92px;height:66px;object-fit:cover;border:1px solid #cbd5e1;border-radius:6px;background:#f8fafc"><a href="#" data-report-photo-id="${reportIdAttr}" onclick="openReportPhotoById(${safeJsArg(r.id)});return false" class="text-blue-700 underline font-semibold text-[10px]">Buka ukuran penuh</a></div>`
+            : '<span class="text-slate-400">Tidak ada foto</span>';
+          return `<tr data-report-status="${escapeHTML(String(r.status || ''))}"><td class="p-3 whitespace-nowrap">${escapeHTML(formatDateDisplay(r.tanggal))}</td><td class="p-3 whitespace-nowrap">${escapeHTML(r.jamMulai ? formatTimeDisplay(r.jamMulai) : '—')}–${escapeHTML(r.jamSelesai ? formatTimeDisplay(r.jamSelesai) : '—')}</td><td class="p-3">${escapeHTML(rhkName)}</td><td class="p-3">${escapeHTML(r.kegiatan || '')}</td><td class="p-3 text-center font-bold">${escapeHTML(String(volume))}</td><td class="p-3">${escapeHTML(unit)}</td><td class="p-2 text-center align-middle">${photoCell}</td></tr>`;
         }).join('') : '<tr><td colspan="7" class="p-3 text-center text-slate-400">Belum ada laporan pada periode ini.</td></tr>';
+        // Muat foto setelah elemen tabel benar-benar dibuat; sebelumnya lazy-loader tidak pernah dipanggil.
+        loadReportPhotos();
       }
       const summaryBody = document.getElementById('rekap-rhk-summary-body');
       if (summaryBody) {
@@ -3557,6 +3573,17 @@
           }
         }
         if (elementId === 'printable-rekap-kinerja-container') {
+          // Rekap resmi hanya mencantumkan laporan yang sudah disetujui.
+          const reportTable = clone.querySelector('#rekap-kinerja-month-body');
+          if (reportTable) {
+            const rows = [...reportTable.querySelectorAll('tr[data-report-status]')];
+            rows.forEach(row => { if (row.dataset.reportStatus !== 'Disetujui') row.remove(); });
+            if (rows.length && !reportTable.querySelector('tr[data-report-status="Disetujui"]')) {
+              printWindow.close();
+              notify('Tidak ada laporan berstatus Disetujui pada periode yang dipilih. Rekap belum dapat dicetak.');
+              return;
+            }
+          }
           const photoLinks = [...clone.querySelectorAll('a[data-report-photo-id]')];
           // Foto cetak: ambil langsung dari server, retry hingga 3 kali, dan hindari cache Promise gagal/stale.
           let photoIndex = 0;
@@ -3671,31 +3698,27 @@
       printElement('','printable-final-kinerja');
     }
 
-    function handlePrintRekapKinerja() {
-      if (!currentUser) return;
+    async function handlePrintRekapKinerja() {
+      if (!currentUser) { notify('Sesi pengguna tidak ditemukan. Silakan masuk kembali.'); return; }
       const selectedMonth = monthKeyFromSelect('rekap-bulan-kinerja-select');
       const selectedRange = getKinerjaDateRange();
-      const hasSelectedRange = !!(selectedRange.from || selectedRange.to);
-      const allMyReports = dbLaporan.filter(l => l.userId === currentUser.id);
-      // Jika pegawai memilih rentang tanggal, jangan batasi lagi berdasarkan bulan dropdown.
-      // Batas yang tidak diisi mengikuti awal/akhir bulan terpilih agar filter parsial tetap konsisten.
       const [selectedYear, selectedMonthNumber] = selectedMonth.split('-').map(Number);
       const selectedMonthStart = `${selectedMonth}-01`;
       const selectedMonthEnd = `${selectedMonth}-${String(new Date(selectedYear, selectedMonthNumber, 0).getDate()).padStart(2,'0')}`;
       const rangeFrom = selectedRange.from || selectedMonthStart;
       const rangeTo = selectedRange.to || selectedMonthEnd;
       if (rangeFrom > rangeTo) { notify('Rentang tanggal tidak valid. Periksa kembali tanggal Dari dan Sampai.'); return; }
-      const myLaporan = hasSelectedRange
-        ? allMyReports.filter(l => { const key = dateKeyISO(l.tanggal); return key >= rangeFrom && key <= rangeTo; })
-        : allMyReports.filter(l => isInMonth(l.tanggal, selectedMonth));
-      const approvedTotal = myLaporan.filter(l => l.status === 'Disetujui').length;
-      if (myLaporan.length === 0) { notify('Tidak ada kegiatan pada rentang tanggal yang dipilih untuk dicetak.'); return; }
-
-      if (currentUser.role === 'PJLP' && approvedTotal < myLaporan.length) {
-        notify('Peringatan: Rekap Kinerja Bulanan belum dapat dicetak karena laporan harian Anda belum sepenuhnya disetujui oleh Atasan / Verifikator Bidang.');
-        return;
+      const selectedReports = (dbLaporan || []).filter(l => String(l.userId) === String(currentUser.id)).filter(l => {
+        const key = dateKeyISO(l.tanggal);
+        return key >= rangeFrom && key <= rangeTo;
+      });
+      const approvedTotal = selectedReports.filter(l => l.status === 'Disetujui').length;
+      if (!selectedReports.length) { notify('Tidak ada kegiatan pada rentang tanggal yang dipilih untuk dicetak.'); return; }
+      if (!approvedTotal) { notify('Belum ada laporan berstatus Disetujui pada periode yang dipilih. Rekap belum dapat dicetak.'); return; }
+      if (approvedTotal < selectedReports.length) {
+        notify(`Rekap akan mencantumkan ${approvedTotal} laporan yang telah disetujui. ${selectedReports.length - approvedTotal} laporan Pending/Ditolak tidak dimasukkan.`);
       }
-      printElement('REKAPITULASI KINERJA BULANAN PJLP','printable-rekap-kinerja-container');
+      await printElement('REKAPITULASI KINERJA BULANAN PJLP','printable-rekap-kinerja-container');
     }
 
     // Geofence & Camera
