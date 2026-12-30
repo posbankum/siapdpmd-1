@@ -657,7 +657,9 @@ function getVerifierName_(user, usersOpt) {
 }
 
 function getReportPhoto_(user, reportId) {
-  const report = findById_('Reports', reportId);
+  const id = String(reportId || '').trim();
+  if (!id) throw new Error('ID laporan foto tidak valid.');
+  const report = findById_('Reports', id);
   if (!report) throw new Error('Laporan kegiatan tidak ditemukan.');
   if (user.role === 'PJLP') {
     if (String(report.userId) !== String(user.id)) throw new Error('Akses foto ditolak.');
@@ -667,10 +669,20 @@ function getReportPhoto_(user, reportId) {
   } else if (user.role !== 'SuperAdmin') {
     throw new Error('Akses foto ditolak.');
   }
-  if (!report.fotoFileId) throw new Error('Berkas foto kegiatan tidak tersedia pada database.');
-  const file = DriveApp.getFileById(String(report.fotoFileId));
+
+  // Dukungan data lama: kolom fotoFileId dapat berisi ID Drive atau URL Drive.
+  let fileId = String(report.fotoFileId || '').trim();
+  if (!fileId) throw new Error('Berkas foto kegiatan tidak tersedia pada database.');
+  const urlId = fileId.match(/(?:[?&]id=|\/d\/)([A-Za-z0-9_-]{20,})/);
+  if (urlId) fileId = urlId[1];
+  if (!/^[A-Za-z0-9_-]{20,}$/.test(fileId)) throw new Error('Referensi berkas foto pada database tidak valid.');
+
+  let file;
+  try { file = DriveApp.getFileById(fileId); }
+  catch (err) { throw new Error('Foto kegiatan tidak dapat diakses di Google Drive. Periksa keberadaan file dan izin akun deployment.'); }
+  if (file.isTrashed()) throw new Error('Berkas foto kegiatan telah berada di Sampah Google Drive.');
   const blob = file.getBlob();
-  const mime = String(blob.getContentType() || '').toLowerCase();
+  const mime = String(blob.getContentType() || file.getMimeType() || '').toLowerCase();
   if (!/^image\/(jpeg|jpg|png|webp|gif)$/.test(mime)) throw new Error('Jenis berkas foto tidak didukung.');
   const bytes = blob.getBytes();
   if (!bytes.length || bytes.length > APP.MAX_UPLOAD_BYTES) throw new Error('Foto terlalu besar untuk ditampilkan. Unggah ulang foto dengan ukuran lebih kecil.');
